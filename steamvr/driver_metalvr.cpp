@@ -414,6 +414,24 @@ public:
         if (ok)
           out.push_back(layer);
       }
+      // The frame goes to metalvrd one Present later. Nothing in this process tells when the application's GPU has
+      // finished drawing its eye images (on Windows the sync texture's keyed mutex orders that; under Mullion it does
+      // not), and read right away an image often still holds what it showed three frames before, under the new
+      // frame's pose: the view steps back for a frame. A refresh later the drawing has landed. (VRmin's SteamVR driver
+      // found the same and does the same.) The frame keeps the pose and sample it was drawn with, so the headset still
+      // reprojects it to where the head is when it is shown.
+      std::vector<mvr_layer> drawn = std::move(out);
+      out.clear();
+      const ULONGLONG now_ms = GetTickCount64();
+      if (!held_.empty() && now_ms - held_ms_ <= kHeldMaxMs) {
+        out = std::move(held_);
+        std::swap(render_sample, held_sample_);
+      } else {
+        held_sample_ = render_sample;
+        render_sample = 0;
+      }
+      held_ = std::move(drawn);
+      held_ms_ = now_ms;
     }
     if (keyed) {
       if (acquired)
@@ -547,6 +565,7 @@ private:
     Set &set = *found->second;
     for (HANDLE h : set.handles)
       handles_.erase(reinterpret_cast<vr::SharedTextureHandle_t>(h));
+    held_.clear(); // the held frame may show this set's images
     mvr_swapchain_destroy_request request{id};
     mvr_result_response response{};
     link_.connection().call(MVR_MSG_SWAPCHAIN_DESTROY, request, response);
@@ -572,6 +591,11 @@ private:
   std::map<vr::SharedTextureHandle_t, std::pair<Set *, uint32_t>> handles_;
   std::map<vr::SharedTextureHandle_t, ID3D11Texture2D *> sync_;
   std::vector<std::array<SubmitLayerPerEye_t, 2>> layers_;
+  // the last Present's frame, handed over with the next one (mutex_)
+  static constexpr ULONGLONG kHeldMaxMs = 100; // older than this (the compositor paused), it is not shown
+  std::vector<mvr_layer> held_;
+  uint64_t held_sample_ = 0;
+  ULONGLONG held_ms_ = 0;
   unsigned long long sync_failures_ = 0;
   ULONGLONG last_sync_log_ = 0;
   uint32_t next_swapchain_id_ = 1;

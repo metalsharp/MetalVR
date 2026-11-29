@@ -27,6 +27,14 @@ projection layer. The sync texture's keyed mutex orders only the driver's own GP
 the fence, `metalvrd` could read half-drawn eye images, which show as flashing magenta, red, green or blue blocks and
 lines. The compositor's next frame starts at the headset's next refresh, as `metalvrd` paces it.
 
+Nothing orders the game's own drawing into its eye images, though, which happens in the game's process. Read right
+away, an image often still holds the picture it had three frames before, under the new frame's pose, and the view
+steps back for a frame. So each frame goes to `metalvrd` one `Present` later, with the pose it was drawn with; the
+headset still reprojects it to where the head is when it is shown. `metalvrd` also checks each composed frame's
+picture: one identical to what its image held last time, while the frame before was different, has not been drawn
+yet, and `metalvrd` waits up to 8 ms for the drawing before leaving the frame out. Run `metalvrd --verbose` to see
+how often that happens (`undrawn:` and `stale:` lines).
+
 ## Setting it up
 
 1. Install MetalVR (`install.sh`). It copies the driver folder into
