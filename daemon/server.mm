@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <set>
@@ -130,6 +132,267 @@ struct Server::Impl {
   int64_t last_report_ns = 0;
   uint64_t last_report_frames = 0;
 
+  // --- stale frames ---------------------------------------------------------------------------------------------
+  // SteamVR's compositor runs in a process of its own and hands each frame over through a keyed mutex that, under
+  // Mullion, it mostly sees time out ("rendering the next frame before the driver took the sync texture"). Now and
+  // then a frame then reaches the headset that shows a view from a moment ago -- the menu looked at before a head
+  // turn -- with nothing in its timing to tell. A swapchain's images take turns, so an image is drawn into every few
+  // frames; one handed over again after a long gap holds an old picture. And a frame is drawn for where the head
+  // was two or three refreshes ago: how its drawing pose sits from the head's current one barely changes from frame
+  // to frame (whatever fixed rotation SteamVR's play space adds cancels out), so a frame where that jumps by tens of
+  // degrees was drawn for an old head direction. A projection layer found stale either way is left out; a frame
+  // whose first projection layer is stale is not shown at all, and the headset reprojects the previous one instead.
+  // A jump that lasts (a recenter) is taken as the new normal after kRelearnFrames. frame_mutex guards all of this.
+  struct LayerCheck {
+    bool projection = false;
+    uint32_t views = 0;
+    uint64_t keys[2] = {};          // (client, swapchain, image) of each view
+    uint32_t swapchain = 0, image = 0; // the first view's, for the log
+    mvr_quat orientation{0, 0, 0, 1}; // what the layer was drawn for
+  };
+  static constexpr uint64_t kStaleImageFrames = 24; // a third of a second at 72 Hz: eight turns of a 3-image swapchain
+  static constexpr uint64_t kNoteImageFrames = 9;
+  static constexpr float kStaleAngleDeg = 45.0f; // a fresh frame's offset moves this much only above ~1000 deg/s
+  static constexpr float kNoteAngleDeg = 15.0f;
+  static constexpr uint32_t kRelearnFrames = 24;
+  static constexpr uint64_t kSampleResetNs = 10'000'000'000; // a headset that reconnected starts its timestamps over
+  std::map<uint64_t, uint64_t> image_last_frame; // when each image was last part of a frame
+  uint64_t frames_seen = 0;
+  uint64_t newest_sample_id = 0;
+  uint64_t stale_frames_dropped = 0, stale_layers_dropped = 0, samples_back = 0;
+  uint64_t worst_image_gap = 0, worst_sample_back_ns = 0;
+  float worst_angle_deg = 0;
+  uint32_t stale_notes_left = 12; // detail lines left in this report window
+  mvr_quat drawn_offset{0, 0, 0, 1}; // the last accepted frame's drawing pose, relative to the head's then
+  bool drawn_offset_known = false;
+  uint32_t offset_misses = 0; // frames in a row whose offset jumped
+
+  // An old picture can also arrive under a new pose: the image was handed over, but what it holds is what was drawn
+  // a few hundred milliseconds ago, while the pose it names is the current one. The headset then shows the old view
+  // where the head points now -- a one-frame twitch toward wherever the head was. Neither the image's turn nor the
+  // pose gives that away, only the picture: a fresh frame looks most like the frame just before it, so one that looks
+  // far more like a frame several back, which was drawn for a head direction degrees away from the one this frame
+  // names, is that old view. Each composed frame leaves a small grey thumbnail of its left eye for the comparison.
+  struct Shown {
+    std::vector<float> thumb;
+    mvr_quat orientation{0, 0, 0, 1}; // the drawing pose the frame named
+  };
+  static constexpr uint32_t kThumbWidth = 64, kThumbHeight = 36;
+  static constexpr size_t kShownFrames = 90;     // a second and a quarter at 72 Hz
+  static constexpr size_t kOldestNear = 3;       // frames this recent may look alike for good reason
+  static constexpr float kContentJump = 2.0f;    // mean grey change from the frame before (of 255) worth a look
+  static constexpr float kContentRatio = 0.5f;   // an older frame has to look this much closer than the last one
+  static constexpr float kContentPoseDeg = 3.0f; // and have been drawn for a head direction this far off
+  static constexpr uint32_t kMaxContentDrops = 3; // in a row; then the picture is taken as it is
+  std::deque<Shown> shown;
+  uint32_t content_drops_in_row = 0;
+  uint64_t content_dropped = 0;
+  size_t worst_content_age = 0;
+
+  static std::vector<float> thumbnail(CVPixelBufferRef buffer) {
+    std::vector<float> thumb;
+    if (CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA ||
+        CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+      return thumb;
+    const auto *base = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(buffer));
+    const size_t stride = CVPixelBufferGetBytesPerRow(buffer);
+    const size_t width = CVPixelBufferGetWidth(buffer) / 2, height = CVPixelBufferGetHeight(buffer); // left eye
+    if (base && width >= 2 * kThumbWidth && height >= 2 * kThumbHeight) {
+      thumb.resize(kThumbWidth * kThumbHeight);
+      for (uint32_t ty = 0; ty < kThumbHeight; ++ty)
+        for (uint32_t tx = 0; tx < kThumbWidth; ++tx) {
+          const size_t x = (2 * tx + 1) * width / (2 * kThumbWidth), y = (2 * ty + 1) * height / (2 * kThumbHeight);
+          float grey = 0;
+          for (size_t dy = 0; dy < 2; ++dy)
+            for (size_t dx = 0; dx < 2; ++dx) {
+              const uint8_t *p = base + (y + dy) * stride + (x + dx) * 4; // B, G, R, A
+              grey += 0.114f * p[0] + 0.587f * p[1] + 0.299f * p[2];
+            }
+          thumb[ty * kThumbWidth + tx] = grey * 0.25f;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    return thumb;
+  }
+
+  static float thumbDiff(const std::vector<float> &a, const std::vector<float> &b) {
+    if (a.size() != b.size() || a.empty())
+      return 0;
+    float sum = 0;
+    for (size_t i = 0; i < a.size(); ++i)
+      sum += std::fabs(a[i] - b[i]);
+    return sum / a.size();
+  }
+
+  // The commonest old picture is the image's own previous one. An application draws into its images in turn on a GPU
+  // queue metalvrd does not wait on (under Mullion the compositor hands the frame over before the drawing is done), so
+  // an image can be read before this turn's drawing lands: it still holds what it showed a full turn ago, exactly,
+  // while the pose it names is the new one -- the view steps back a few degrees for a frame. A fresh drawing differs
+  // from the image's last one whenever anything moved, so a picture identical to it while the frame before was
+  // different is one not drawn yet: wait a moment and look again, and leave the frame out if it never arrives.
+  static constexpr float kSameImage = 0.3f;     // mean grey change (of 255) that is the same picture
+  static constexpr float kMovedSince = 1.0f;    // and the frame before has to differ by more than this
+  static constexpr int64_t kRedrawWaitNs = 8'000'000; // how long to wait for the drawing to land
+  std::map<uint64_t, std::vector<float>> image_thumbs; // each image's picture when it was last shown
+  uint64_t undrawn_frames = 0, undrawn_waited = 0, undrawn_dropped = 0;
+  int64_t worst_redraw_wait_ns = 0;
+
+  // true when the picture is the image's previous one, not yet redrawn; frame_mutex held
+  bool undrawn(uint64_t image, const std::vector<float> &thumb) const {
+    if (thumb.empty() || shown.empty())
+      return false;
+    auto found = image_thumbs.find(image);
+    if (found == image_thumbs.end())
+      return false;
+    const float same = thumbDiff(thumb, found->second);
+    return same < kSameImage && thumbDiff(thumb, shown.back().thumb) > std::max(kMovedSince, 4.0f * same);
+  }
+
+  // false when the composed frame shows an old view under a new pose; frame_mutex held
+  bool freshContent(std::vector<float> &&thumb, uint64_t image, const mvr_quat &drawn) {
+    Shown now{std::move(thumb), drawn};
+    if (now.thumb.empty())
+      return true;
+    if (!shown.empty() && shown.size() > kOldestNear) {
+      const Shown &last = shown.back();
+      const float jump = thumbDiff(now.thumb, last.thumb);
+      if (jump > kContentJump) {
+        float best = jump;
+        size_t best_index = shown.size();
+        for (size_t i = 0; i + kOldestNear <= shown.size(); ++i) { // ages kOldestNear and up
+          const float d = thumbDiff(now.thumb, shown[i].thumb);
+          if (d < best) {
+            best = d;
+            best_index = i;
+          }
+        }
+        if (best_index < shown.size() && best < kContentRatio * jump) {
+          const size_t age = shown.size() - best_index;
+          const float then_deg = angleDeg(drawn, shown[best_index].orientation);
+          const float last_deg = angleDeg(drawn, last.orientation);
+          const bool stale = then_deg > kContentPoseDeg && then_deg > 2.0f * last_deg;
+          const bool drop = stale && content_drops_in_row < kMaxContentDrops;
+          if (stale && stale_notes_left) {
+            --stale_notes_left;
+            logDebug("frame %llu: looks like the frame %zu back (grey change %.1f, against %.1f from the last one), "
+                     "which was drawn %.1f deg from this frame's pose (the last one %.1f deg)%s",
+                     static_cast<unsigned long long>(frames_seen), age, best, jump, then_deg, last_deg,
+                     drop ? "; frame not shown" : "; shown, too many in a row");
+          }
+          if (drop) {
+            ++content_drops_in_row;
+            ++content_dropped;
+            worst_content_age = std::max(worst_content_age, age);
+            return false;
+          }
+        }
+      }
+    }
+    content_drops_in_row = 0;
+    if (image)
+      image_thumbs[image] = now.thumb;
+    shown.push_back(std::move(now));
+    if (shown.size() > kShownFrames)
+      shown.pop_front();
+    return true;
+  }
+
+  static uint64_t imageKey(uint64_t client, uint32_t swapchain, uint32_t image) {
+    return (client << 48) ^ (static_cast<uint64_t>(swapchain) << 16) ^ image;
+  }
+
+  // the angle between two orientations, in degrees
+  static float angleDeg(const mvr_quat &a, const mvr_quat &b) {
+    const float na = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w);
+    const float nb = std::sqrt(b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w);
+    if (na < 1e-6f || nb < 1e-6f)
+      return 0;
+    float d = std::fabs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w) / (na * nb);
+    if (d > 1.0f)
+      d = 1.0f;
+    return 2.0f * std::acos(d) * 57.2957795f;
+  }
+
+  // false when nothing of the frame is left to show
+  bool filterStale(const mvr_frame_end_request &request, ComposeFrame &frame, const std::vector<LayerCheck> &checks,
+                   const mvr_quat *head) {
+    const uint64_t number = ++frames_seen;
+    // sample ids are tracking timestamps: one older than the newest seen names a pose from before it
+    if (request.sample_id) {
+      if (request.sample_id >= newest_sample_id || newest_sample_id - request.sample_id > kSampleResetNs) {
+        newest_sample_id = request.sample_id;
+      } else {
+        ++samples_back;
+        worst_sample_back_ns = std::max(worst_sample_back_ns, newest_sample_id - request.sample_id);
+      }
+    }
+    std::vector<bool> keep(checks.size(), true);
+    bool drop_frame = false, first_projection = true;
+    for (size_t i = 0; i < checks.size(); ++i) {
+      const LayerCheck &c = checks[i];
+      if (!c.projection)
+        continue;
+      uint64_t gap = 0;
+      for (uint32_t v = 0; v < c.views; ++v) {
+        auto found = image_last_frame.find(c.keys[v]);
+        if (found != image_last_frame.end())
+          gap = std::max(gap, number - found->second);
+        image_last_frame[c.keys[v]] = number;
+      }
+      float angle = 0;
+      bool angle_stale = false;
+      if (head) {
+        const mvr_quat offset = quatNormalize(quatMul(quatConj(*head), c.orientation));
+        if (drawn_offset_known)
+          angle = angleDeg(offset, drawn_offset);
+        angle_stale = angle > kStaleAngleDeg;
+        if (first_projection) {
+          if (!angle_stale) {
+            drawn_offset = offset;
+            drawn_offset_known = true;
+            offset_misses = 0;
+          } else if (++offset_misses >= kRelearnFrames) {
+            drawn_offset = offset; // it stayed there: a new normal, not an old frame
+            offset_misses = 0;
+            angle_stale = false;
+          }
+        }
+      }
+      worst_image_gap = std::max(worst_image_gap, gap);
+      worst_angle_deg = std::max(worst_angle_deg, angle);
+      const bool stale = gap > kStaleImageFrames || angle_stale;
+      if (stale) {
+        keep[i] = false;
+        if (first_projection)
+          drop_frame = true;
+      }
+      if ((gap > kNoteImageFrames || angle > kNoteAngleDeg) && stale_notes_left) {
+        --stale_notes_left;
+        logDebug("frame %llu: layer %zu (swapchain %u image %u) last shown %llu frames ago, drawn %.0f deg off from "
+                 "recent frames%s",
+                 static_cast<unsigned long long>(number), i, c.swapchain, c.image, static_cast<unsigned long long>(gap),
+                 angle, !stale ? "" : first_projection ? "; frame not shown" : "; layer left out");
+      }
+      first_projection = false;
+    }
+    if (drop_frame) {
+      ++stale_frames_dropped;
+      return false;
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < frame.layers.size() && i < keep.size(); ++i) {
+      if (!keep[i]) {
+        ++stale_layers_dropped;
+        continue;
+      }
+      if (kept != i)
+        frame.layers[kept] = std::move(frame.layers[i]);
+      ++kept;
+    }
+    frame.layers.resize(kept);
+    return !frame.layers.empty();
+  }
+
   void onEncoded(EncodedFrame &&frame) {
     if (!frame.config.empty())
       driver->sendVideoConfig(frame.info.codec, frame.config.data(), frame.config.size());
@@ -239,6 +502,7 @@ struct Server::Impl {
       return MVR_OK;
 
     ComposeFrame frame;
+    std::vector<LayerCheck> checks; // one per layer in frame.layers, for filterStale
     bool have_eyes = false;
     for (uint32_t i = 0; i < request.layer_count; ++i) {
       const mvr_layer &in = layers[i];
@@ -277,8 +541,21 @@ struct Server::Impl {
         }
         have_eyes = true;
       }
+      LayerCheck check;
+      check.projection = in.type == MVR_LAYER_PROJECTION;
+      check.views = views;
+      for (uint32_t v = 0; v < views; ++v)
+        check.keys[v] = imageKey(client.id, in.views[v].swapchain_id, in.views[v].image_index);
+      check.swapchain = in.views[0].swapchain_id;
+      check.image = in.views[0].image_index;
+      check.orientation = in.views[0].pose.orientation;
+      checks.push_back(check);
       frame.layers.push_back(std::move(layer));
     }
+    // where the head points now, to tell a frame drawn for somewhere else
+    mvr_tracking_response now_tracking{};
+    driver->tracking(nowNs(), now_tracking);
+    const bool head_known = (now_tracking.flags & MVR_TRACKING_HEAD_VALID) != 0;
     if (!have_eyes) {
       // only quads: place them with the newest poses
       mvr_tracking_response tracking{};
@@ -291,7 +568,16 @@ struct Server::Impl {
     frame.head_pose.orientation = frame.eye_pose[0].orientation;
     frame.head_pose.position = (frame.eye_pose[0].position + frame.eye_pose[1].position) * 0.5f;
 
+    uint64_t first_image = 0; // the bottom projection layer's left image, whose picture is checked
+    for (const LayerCheck &c : checks)
+      if (c.projection) {
+        first_image = c.keys[0];
+        break;
+      }
+
     std::lock_guard<std::mutex> lock(frame_mutex);
+    if (!filterStale(request, frame, checks, head_known ? &now_tracking.head.orientation : nullptr))
+      return MVR_OK; // all of it was an old picture: the headset keeps showing the frame before
     const VideoParams params = driver->videoParams();
     if (!params.frame_width || !params.frame_height)
       return MVR_OK;
@@ -304,6 +590,39 @@ struct Server::Impl {
     CVPixelBufferRef buffer = compositor->compose(frame);
     if (!buffer)
       return MVR_ERR_INTERNAL;
+    if (have_eyes) {
+      std::vector<float> thumb = thumbnail(buffer);
+      if (undrawn(first_image, thumb)) {
+        // the image still holds its last picture: give the application's drawing a moment to land
+        ++undrawn_frames;
+        const int64_t wait_begin = nowNs();
+        while (undrawn(first_image, thumb) && nowNs() - wait_begin < kRedrawWaitNs) {
+          std::this_thread::sleep_for(std::chrono::microseconds(1500));
+          CVPixelBufferRelease(buffer);
+          buffer = compositor->compose(frame);
+          if (!buffer)
+            return MVR_ERR_INTERNAL;
+          thumb = thumbnail(buffer);
+        }
+        const int64_t waited = nowNs() - wait_begin;
+        worst_redraw_wait_ns = std::max(worst_redraw_wait_ns, waited);
+        if (undrawn(first_image, thumb)) {
+          ++undrawn_dropped;
+          if (stale_notes_left) {
+            --stale_notes_left;
+            logDebug("frame %llu: image still held its last picture after %.1f ms; frame not shown",
+                     static_cast<unsigned long long>(frames_seen), waited / 1e6);
+          }
+          CVPixelBufferRelease(buffer);
+          return MVR_OK; // the headset keeps showing the frame before
+        }
+        ++undrawn_waited;
+      }
+      if (!freshContent(std::move(thumb), first_image, frame.head_pose.orientation)) {
+        CVPixelBufferRelease(buffer);
+        return MVR_OK; // an old view: the headset keeps showing the frame before
+      }
+    }
     compose_ns_total += nowNs() - begin;
     ++composed;
 
@@ -399,6 +718,27 @@ struct Server::Impl {
                  frames / ((now - last_report_ns) / 1e9), static_cast<unsigned long long>(late), max_late / 1e6,
                  compose_ns_total / 1e6 / frames, encode_ns_total / 1e6 / frames, encoded.mean_latency_ms,
                  encoded.max_latency_ms, static_cast<unsigned long long>(encoded.dropped_total));
+      if (last_report_ns && undrawn_frames)
+        logDebug("undrawn: %llu frames read before their drawing landed: %llu shown after waiting (worst %.1f ms), "
+                 "%llu not shown",
+                 static_cast<unsigned long long>(undrawn_frames), static_cast<unsigned long long>(undrawn_waited),
+                 worst_redraw_wait_ns / 1e6, static_cast<unsigned long long>(undrawn_dropped));
+      undrawn_frames = undrawn_waited = undrawn_dropped = 0;
+      worst_redraw_wait_ns = 0;
+      if (last_report_ns && (stale_frames_dropped || stale_layers_dropped || samples_back || content_dropped ||
+                             worst_image_gap > kNoteImageFrames || worst_angle_deg > kNoteAngleDeg))
+        logDebug("stale: %llu frames not shown, %llu layers left out; worst image reuse %llu frames, worst drawing "
+                 "jump %.0f deg; %llu frames named an older sample (worst %.0f ms back); %llu frames showed an old "
+                 "view (worst %zu frames back)",
+                 static_cast<unsigned long long>(stale_frames_dropped),
+                 static_cast<unsigned long long>(stale_layers_dropped), static_cast<unsigned long long>(worst_image_gap),
+                 worst_angle_deg, static_cast<unsigned long long>(samples_back), worst_sample_back_ns / 1e6,
+                 static_cast<unsigned long long>(content_dropped), worst_content_age);
+      stale_frames_dropped = stale_layers_dropped = samples_back = content_dropped = 0;
+      worst_content_age = 0;
+      worst_image_gap = worst_sample_back_ns = 0;
+      worst_angle_deg = 0;
+      stale_notes_left = 12;
       last_report_ns = now;
       last_report_frames = composed;
       compose_ns_total = 0;
