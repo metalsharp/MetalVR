@@ -99,6 +99,7 @@ struct Client {
   bool greeted = false;
   bool ran_session = false; // it began a session at some point, whether or not it still holds one
   std::string name;
+  uint32_t graphics_api = 0; // MVR_GFX_*, from HELLO
   std::map<uint32_t, Swapchain> swapchains;
 };
 
@@ -590,7 +591,11 @@ struct Server::Impl {
     CVPixelBufferRef buffer = compositor->compose(frame);
     if (!buffer)
       return MVR_ERR_INTERNAL;
-    if (have_eyes) {
+    // The picture checks are for Direct3D applications (SteamVR's compositor, games under Mullion), whose drawing
+    // nothing orders before the frame is handed over. The Metal runtime waits for the application's GPU work before
+    // releasing an image, so a Metal frame is always drawn -- and a scene that animates in a loop while the head turns
+    // would only look like an old view.
+    if (have_eyes && client.graphics_api != MVR_GFX_METAL) {
       std::vector<float> thumb = thumbnail(buffer);
       if (undrawn(first_image, thumb)) {
         // the image still holds its last picture: give the application's drawing a moment to land
@@ -771,6 +776,7 @@ struct Server::Impl {
       }
       request.application_name[sizeof(request.application_name) - 1] = 0;
       client.name = request.application_name;
+      client.graphics_api = request.graphics_api;
       client.greeted = true;
       response.result = MVR_OK;
       response.server_time_ns = nowNs();
