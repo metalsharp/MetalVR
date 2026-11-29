@@ -120,6 +120,7 @@ struct Server::Impl {
   uint64_t next_frame = 1;
   bool keyframe_wanted = true;
   uint64_t late_frames = 0; // frame waits that arrived after their slot on the refresh grid
+  int64_t max_late_ns = 0;  // the worst such overrun in the current report window, for --verbose
   std::set<int> open_fds;
 
   std::mutex frame_mutex; // one frame is composed at a time
@@ -202,11 +203,18 @@ struct Server::Impl {
     const int64_t now = nowNs();
     std::lock_guard<std::mutex> lock(mutex);
     int64_t wake = last_wake_ns + period;
-    // an application that fell behind starts its next frame now, and the grid restarts from there
+    // A frame that overran its slot used to restart the grid from `now`, which shifts every later slot: the cadence
+    // then beats against the headset's own refresh and the picture stutters even at full frame rate. Keep the
+    // original phase instead -- skip only the whole periods that were missed, so the next slot still falls on the
+    // lattice last_wake_ns + k*period, the way ALVR's pacer does. A path that overruns often (SteamVR's compositor)
+    // no longer drags the phase around.
     if (wake < now) {
-      if (last_wake_ns)
+      if (last_wake_ns) {
         ++late_frames;
-      wake = now;
+        if (now - wake > max_late_ns)
+          max_late_ns = now - wake; // how far past its slot this frame arrived
+      }
+      wake += ((now - wake) / period + 1) * period;
     }
     last_wake_ns = wake;
     response.result = MVR_OK;
@@ -377,15 +385,18 @@ struct Server::Impl {
       const uint64_t frames = composed - last_report_frames;
       const Encoder::Stats encoded = encoder->takeStats();
       uint64_t late = 0;
+      int64_t max_late = 0;
       {
         std::lock_guard<std::mutex> state(mutex);
         late = late_frames;
         late_frames = 0;
+        max_late = max_late_ns;
+        max_late_ns = 0;
       }
       if (last_report_ns && frames)
-        logDebug("%.1f frames/s (%llu late), compose %.2f ms, encoder submit %.2f ms, encode %.2f ms (max %.2f), "
-                 "%llu dropped",
-                 frames / ((now - last_report_ns) / 1e9), static_cast<unsigned long long>(late),
+        logDebug("%.1f frames/s (%llu late, worst %.1f ms over slot), compose %.2f ms, encoder submit %.2f ms, "
+                 "encode %.2f ms (max %.2f), %llu dropped",
+                 frames / ((now - last_report_ns) / 1e9), static_cast<unsigned long long>(late), max_late / 1e6,
                  compose_ns_total / 1e6 / frames, encode_ns_total / 1e6 / frames, encoded.mean_latency_ms,
                  encoded.max_latency_ms, static_cast<unsigned long long>(encoded.dropped_total));
       last_report_ns = now;
