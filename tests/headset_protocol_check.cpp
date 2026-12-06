@@ -16,7 +16,7 @@
 #include "foveation.h"
 #include "headsets.h"
 #include "json_value.h"
-#include "lighthouse_protocol.h"
+#include "lighthouse_config_read.h"
 #include "psvr2_protocol.h"
 #include "rift_s_protocol.h"
 
@@ -123,6 +123,41 @@ void lighthouseIdentify() {
   check(modelFromConfig("Knuckles Right") == Model::None, "config: a controller is no headset");
   check(headsetOf(Model::Index) == MVR_HEADSET_VALVE_INDEX && headsetOf(Model::None) == MVR_HEADSET_UNKNOWN,
         "headsetOf");
+}
+
+void lighthouseRadioRetry() {
+  using namespace lighthouse;
+  using Clock = std::chrono::steady_clock;
+  const std::string json = R"({"model_number":"Vive. Controller MV"})";
+  const auto payload = deflate(json); // one data chunk followed by an empty chunk
+  std::atomic<bool> stop{false};
+  int starts = 0, chunks = 0;
+  Clock::time_point first_stall, answered;
+  const auto receiver = [&](uint8_t id, uint8_t *out, size_t size) -> size_t {
+    if (id == kConfigStartReport) {
+      ++starts;
+      return 1;
+    }
+    if (id != kConfigReadReport || payload.size() + 2 > size) return 0;
+    ++chunks;
+    if (chunks == 1) first_stall = Clock::now();
+    if (chunks <= 2) return 0;
+    out[0] = id;
+    if (chunks == 3) {
+      answered = Clock::now();
+      out[1] = static_cast<uint8_t>(payload.size());
+      std::memcpy(out + 2, payload.data(), payload.size());
+      return payload.size() + 2;
+    }
+    out[1] = 0;
+    return 2;
+  };
+  const auto read = readConfig([&](uint8_t id, uint8_t *out, size_t size) {
+    return retryRadioFeature([&] { return receiver(id, out, size); }, stop);
+  });
+  check(read.error == ConfigError::None && read.json == json && starts == 1 && chunks == 4,
+        "wand config: a stalled chunk is retried in place and the configuration completes");
+  check(answered - first_stall >= 2 * kRadioRetry, "wand config: the receiver gets time between attempts");
 }
 
 void lighthouseConfig() {
@@ -746,6 +781,7 @@ int main() {
   json();
   lighthouseIdentify();
   lighthouseConfig();
+  lighthouseRadioRetry();
   lighthouseImu();
   lighthouseCommands();
   lighthouseControllers();

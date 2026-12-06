@@ -9,8 +9,10 @@
 #import <Foundation/Foundation.h>
 #import <IOKit/hid/IOHIDManager.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -21,7 +23,7 @@
 #include "common.h"
 #include "direct_backend.h"
 #include "hid_util.h"
-#include "lighthouse_protocol.h"
+#include "lighthouse_config_read.h"
 #include "lighthouse_tracking.h"
 
 namespace metalvr {
@@ -57,6 +59,11 @@ private:
   int64_t base_ns_ = 0;
 };
 
+struct ControllerCalibration {
+  ControllerConfig config;
+  ImuRanges ranges;
+};
+
 struct Controller {
   IOHIDDeviceRef device = nullptr;
   bool gen2 = false;
@@ -66,9 +73,20 @@ struct Controller {
   ControllerState state;
   int hand = -1;
   TickClock clock;
-  std::chrono::steady_clock::time_point retry{};
   uint8_t buffer[64];
   class LighthouseBackend *owner = nullptr;
+  // The worker publishes the calibration here for registration on the HID run loop.
+  std::thread reader;
+  std::atomic<bool> stop_reading{false};
+  std::mutex result_mutex;
+  std::optional<ControllerCalibration> result;
+  // The reader uses the device: it is stopped before the device is closed.
+  void stopReader() {
+    stop_reading = true;
+    if (reader.joinable())
+      reader.join();
+  }
+  ~Controller() { stopReader(); }
 };
 
 class LighthouseBackend final : public DirectBackend {
@@ -188,6 +206,7 @@ private:
     {
       std::lock_guard<std::mutex> lock(controllers_mutex_);
       for (auto &c : controllers_) {
+        c->stopReader();
         IOHIDDeviceUnscheduleFromRunLoop(c->device, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
         IOHIDDeviceClose(c->device, kIOHIDOptionsTypeNone);
         CFRelease(c->device);
@@ -211,26 +230,14 @@ private:
     clock_.reset();
   }
 
-  // a device's configuration: feature report 0x10 starts it, 0x11 reports carry it until an empty one
-  static std::optional<std::string> readConfig(IOHIDDeviceRef device) {
-    uint8_t report[64];
-    if (!hid::getFeature(device, kConfigStartReport, report, sizeof(report)))
-      return std::nullopt;
-    ConfigAssembler assembler;
-    for (int i = 0; i < 512 && !assembler.done(); ++i) {
-      const size_t n = hid::getFeature(device, kConfigReadReport, report, sizeof(report));
-      if (!n || !assembler.add(report, n))
-        return std::nullopt;
-    }
-    return assembler.json();
-  }
-
   bool configure() {
-    const auto json = readConfig(sensors_);
-    const auto config = json ? parseHeadsetConfig(*json) : std::nullopt;
+    const auto read = readConfig([&](uint8_t id, uint8_t *report, size_t size) {
+      return hid::getFeature(sensors_, id, report, size);
+    });
+    const auto config = read.error == ConfigError::None ? parseHeadsetConfig(read.json) : std::nullopt;
     if (!config) {
       logInfo("lighthouse: %s on USB, but its configuration (lenses, IMU) %s; it is not driven", nameOf(model_),
-              json ? "is not one MetalVR reads" : "could not be read");
+              read.error == ConfigError::None ? "is not one MetalVR reads" : "could not be read");
       return false;
     }
     if (config->model != model_)
@@ -313,34 +320,76 @@ private:
     host_->directOn(false);
   }
 
+  static const char *configDiagnostic(ConfigError error) {
+    switch (error) {
+    case ConfigError::MissingChunk: return "a chunk (0x11) never came";
+    case ConfigError::BadChunk: return "a configuration chunk had an invalid length or header";
+    case ConfigError::UnpackFailed: return "it did not unpack";
+    case ConfigError::ParseFailed: return "the configuration could not be parsed";
+    case ConfigError::None:
+    case ConfigError::NoAnswer: return nullptr; // A powered-off wand is quiet.
+    }
+    return nullptr;
+  }
+
+  static void readControllerConfig(Controller &c) {
+    const auto getFeature = [&](uint8_t id, uint8_t *report, size_t size) {
+      return retryRadioFeature([&] { return hid::getFeature(c.device, id, report, size); }, c.stop_reading);
+    };
+    ConfigError last_error = ConfigError::None;
+    std::optional<std::string> last_unknown_model;
+    while (!c.stop_reading) {
+      auto read = readConfig(getFeature);
+      auto config = read.error == ConfigError::None ? parseControllerConfig(read.json) : std::nullopt;
+      if (config && config->kind != ControllerKind::Unknown) {
+        uint8_t report[64];
+        const size_t n = getFeature(kImuRangeReport, report, sizeof(report));
+        const auto ranges = parseImuRanges(report, n);
+        std::lock_guard<std::mutex> lock(c.result_mutex);
+        c.result = ControllerCalibration{std::move(*config), ranges.value_or(ImuRanges{})};
+        return;
+      }
+      if (config && last_unknown_model != config->model_number) {
+        logInfo("lighthouse: a controller MetalVR does not know (\"%s\")", config->model_number.c_str());
+        last_unknown_model = config->model_number;
+      }
+      if (!config && read.error == ConfigError::None)
+        read.error = ConfigError::ParseFailed;
+      if (const char *why = configDiagnostic(read.error); why && read.error != last_error)
+        logInfo("lighthouse: a controller answered, but its configuration could not be read: %s", why);
+      last_error = read.error;
+      const auto retry_at = std::chrono::steady_clock::now() + (config ? kUnknownModelRetry : kConfigRetry);
+      while (!c.stop_reading && std::chrono::steady_clock::now() < retry_at)
+        std::this_thread::sleep_for(kStopPoll);
+    }
+  }
+
   // A receiver's controller answers once it is on: its configuration says which it is (a wand, a left or right
-  // Index controller). Until then it is asked again every two seconds.
+  // Index controller). Each receiver's reader thread asks until it has it; this takes what the readers have read.
   void serviceControllers() {
-    const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(controllers_mutex_);
     for (auto &c : controllers_) {
-      if (c->configured || now < c->retry)
+      if (c->configured)
         continue;
-      c->retry = now + std::chrono::seconds(2);
-      const auto json = readConfig(c->device);
-      const auto config = json ? parseControllerConfig(*json) : std::nullopt;
-      if (!config || config->kind == ControllerKind::Unknown) {
-        if (json)
-          logInfo("lighthouse: a controller MetalVR does not know (\"%s\")", config ? config->model_number.c_str() : "?");
+      if (!c->reader.joinable()) {
+        c->reader = std::thread(readControllerConfig, std::ref(*c));
         continue;
       }
-      c->config = *config;
-      uint8_t report[64];
-      if (const auto ranges = parseImuRanges(report, hid::getFeature(c->device, kImuRangeReport, report, sizeof(report))))
-        c->ranges = *ranges;
-      c->hand = config->kind == ControllerKind::IndexLeft    ? 0
-                : config->kind == ControllerKind::IndexRight ? 1
-                                                             : freeHand();
+      {
+        std::lock_guard<std::mutex> lock(c->result_mutex);
+        if (!c->result)
+          continue;
+        c->config = std::move(c->result->config);
+        c->ranges = c->result->ranges;
+        c->result.reset();
+      }
+      const auto kind = c->config.kind;
+      c->hand = kind == ControllerKind::IndexLeft ? 0 : kind == ControllerKind::IndexRight ? 1 : freeHand();
       c->configured = true;
       IOHIDDeviceRegisterInputReportCallback(c->device, c->buffer, sizeof(c->buffer), onController, c.get());
       IOHIDDeviceScheduleWithRunLoop(c->device, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
       host_->directControllerGrip(c->hand, mvr_pose{{0, 0, 0, 1}, {0, 0, 0}}, mvr_pose{{0, 0, 0, 1}, {0, 0, 0}});
-      logInfo("lighthouse: %s controller: %s", c->hand == 0 ? "left" : "right", config->model_number.c_str());
+      logInfo("lighthouse: %s controller: %s", c->hand == 0 ? "left" : "right", c->config.model_number.c_str());
     }
   }
 

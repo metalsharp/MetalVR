@@ -73,7 +73,7 @@ Pro, December 2026:
 | Head rotation | From the IMU, the right way up. |
 | Native OpenXR applications | Two Metal applications ran on it through the macOS runtime. |
 | Positions from the base stations | libsurvive finds the headset and both stations, but resets its calibration again and again and its positions are not usable. Not looked into yet. |
-| Vive wands | They connect to the headset's receivers and turn themselves off within a minute; their configuration is not read. Not solved. |
+| Vive wands | Two paired Vive wands on a Vive Pro were identified and stayed on until manually switched off in a short macOS hardware test. The receiver can take several seconds to return a wand’s configuration. |
 
 Not tried on it: SteamVR games, the cameras and `--passthrough`, the IPD and proximity sensors, haptics.
 
