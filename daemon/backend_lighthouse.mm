@@ -285,7 +285,10 @@ private:
     host_->directOn(true);
     // positions from the base stations, when libsurvive is built in; it opens the same devices alongside
     if (lighthouseTrackingBuilt()) {
-      auto tracking = startLighthouseTracking();
+      std::vector<std::string> radios;
+      for (const auto &c : controllers_)
+        radios.push_back(hid::serialNumber(c->device));
+      auto tracking = startLighthouseTracking(false, radios);
       std::lock_guard<std::mutex> lock(tracking_mutex_);
       tracking_ = std::move(tracking);
     } else {
@@ -389,6 +392,12 @@ private:
       IOHIDDeviceRegisterInputReportCallback(c->device, c->buffer, sizeof(c->buffer), onController, c.get());
       IOHIDDeviceScheduleWithRunLoop(c->device, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
       host_->directControllerGrip(c->hand, mvr_pose{{0, 0, 0, 1}, {0, 0, 0}}, mvr_pose{{0, 0, 0, 1}, {0, 0, 0}});
+      {
+        std::lock_guard<std::mutex> tracking_lock(tracking_mutex_);
+        if (tracking_)
+          tracking_->controllerRead(hid::serialNumber(c->device), c->config.serial,
+                                    c->hand == 0 ? LighthouseTracking::kLeft : LighthouseTracking::kRight);
+      }
       logInfo("lighthouse: %s controller: %s", c->hand == 0 ? "left" : "right", c->config.model_number.c_str());
     }
   }

@@ -8,13 +8,18 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <set>
 #include <string>
+#include <vector>
 
 #include <hidapi.h>
 #include <hidapi_darwin.h>
 #include <survive_api.h>
 
 #include "common.h"
+
+// patches/libsurvive/0003 (its driver_vive.h is not among the installed headers)
+extern "C" bool (*survive_vive_radio_is_free)(const wchar_t *usb_serial);
 
 namespace metalvr {
 namespace {
@@ -46,9 +51,26 @@ void logFromSurvive(SurviveSimpleContext *, SurviveLogLevel level, const char *m
     logDebug("libsurvive: %s", message);
 }
 
+// The backend owns only the receivers it opened. libsurvive calls back on its polling thread.
+std::mutex g_radios_mutex;
+std::set<std::wstring> g_busy_radios;
+
+bool radioIsFree(const wchar_t *usb_serial) {
+  std::lock_guard<std::mutex> lock(g_radios_mutex);
+  return !usb_serial || !g_busy_radios.contains(usb_serial);
+}
+
 class Survive final : public LighthouseTracking {
 public:
-  bool start(bool simulated) {
+  bool start(bool simulated, const std::vector<std::string> &radios) {
+    {
+      std::lock_guard<std::mutex> lock(g_radios_mutex);
+      g_busy_radios.clear();
+      for (const auto &radio : radios)
+        if (!radio.empty())
+          g_busy_radios.emplace(radio.begin(), radio.end());
+    }
+    survive_vive_radio_is_free = radios.empty() ? nullptr : radioIsFree;
     // The Lighthouse backend opens the same HID devices: hidapi must not take them for itself. hid_init sets
     // exclusive opening once, at its first call; libsurvive's own call after this one leaves it as set here.
     if (hid_init() != 0)
@@ -107,6 +129,16 @@ public:
     return true;
   }
 
+  void controllerRead(const std::string &radio, const std::string &serial, int device) override {
+    {
+      std::lock_guard<std::mutex> guard(mutex_);
+      if (device == kLeft || device == kRight)
+        hand_serials_[device - kLeft] = serial;
+    }
+    std::lock_guard<std::mutex> lock(g_radios_mutex);
+    g_busy_radios.erase(std::wstring(radio.begin(), radio.end()));
+  }
+
   uint32_t references(mvr_tracking_reference *out) override {
     std::lock_guard<std::mutex> guard(mutex_);
     uint32_t count = 0;
@@ -150,8 +182,8 @@ public:
   }
 
 private:
-  // the head is libsurvive's HMD; a controller is an Index controller of its side, or a Vive wand, the first one
-  // seen the left hand
+  // the head is libsurvive's HMD; a controller is an Index controller of its side, or a Vive wand: the one the backend
+  // has in that hand, or while it has said nothing the first one seen the left hand
   const SurviveSimpleObject *find(int device) {
     const SurviveSimpleObject *wands[2] = {nullptr, nullptr};
     int wand_count = 0;
@@ -167,14 +199,30 @@ private:
         return o;
       if (subtype == SURVIVE_OBJECT_SUBTYPE_KNUCKLES_R && device == kRight)
         return o;
-      if (subtype == SURVIVE_OBJECT_SUBTYPE_WAND && wand_count < 2)
+      if (subtype != SURVIVE_OBJECT_SUBTYPE_WAND)
+        continue;
+      if (device != kLeft && device != kRight)
+        continue;
+      const auto &wanted = hand_serials_[device - kLeft];
+      const auto &other = hand_serials_[device == kLeft ? 1 : 0];
+      const char *serial = survive_simple_serial_number(o);
+      if (!wanted.empty()) {
+        if (serial && wanted == serial)
+          return o;
+      } else if (!other.empty()) {
+        // Never give both hands the same wand while only one configuration is available.
+        if (serial && *serial && other != serial)
+          return o;
+      } else if (wand_count < 2) {
         wands[wand_count++] = o;
+      }
     }
     return device == kLeft ? wands[0] : device == kRight ? wands[1] : nullptr;
   }
 
   SurviveSimpleContext *context_ = nullptr;
   std::string config_path_;
+  std::string hand_serials_[2]; // left, right
   std::mutex mutex_;
 };
 
@@ -182,9 +230,9 @@ private:
 
 bool lighthouseTrackingBuilt() { return true; }
 
-std::unique_ptr<LighthouseTracking> startLighthouseTracking(bool simulated) {
+std::unique_ptr<LighthouseTracking> startLighthouseTracking(bool simulated, const std::vector<std::string> &radios) {
   auto survive = std::make_unique<Survive>();
-  if (!survive->start(simulated)) {
+  if (!survive->start(simulated, radios)) {
     logInfo("lighthouse: libsurvive did not start; rotation only");
     return nullptr;
   }
@@ -197,7 +245,7 @@ std::unique_ptr<LighthouseTracking> startLighthouseTracking(bool simulated) {
 
 namespace metalvr {
 bool lighthouseTrackingBuilt() { return false; }
-std::unique_ptr<LighthouseTracking> startLighthouseTracking(bool) { return nullptr; }
+std::unique_ptr<LighthouseTracking> startLighthouseTracking(bool, const std::vector<std::string> &) { return nullptr; }
 } // namespace metalvr
 
 #endif

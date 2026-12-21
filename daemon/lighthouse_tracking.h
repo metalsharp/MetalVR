@@ -30,6 +30,9 @@ public:
   enum Device { kHead = 0, kLeft = 1, kRight = 2 };
   // the latest pose of a device; false while libsurvive has none
   virtual bool pose(int device, TrackedPose &out) = 0;
+  // the backend has read the configuration of the controller on the radio with this USB serial number, and the
+  // controller with this serial number is in this hand (kLeft or kRight): libsurvive may read it now too
+  virtual void controllerRead(const std::string &radio, const std::string &serial, int device) = 0;
   // the base stations libsurvive knows, where it has them
   virtual uint32_t references(mvr_tracking_reference *out) = 0;
   // every object libsurvive has a pose for, by its name (for checking)
@@ -38,7 +41,9 @@ public:
 
 // libsurvive, started: nothing if MetalVR was built without it or it does not start. `simulated`: libsurvive's own
 // simulated device and base stations instead of USB, for checking the whole path without a headset.
-std::unique_ptr<LighthouseTracking> startLighthouseTracking(bool simulated = false);
+// Leave each listed USB receiver alone until controllerRead() so the two readers do not take each other's chunks.
+std::unique_ptr<LighthouseTracking> startLighthouseTracking(
+    bool simulated = false, const std::vector<std::string> &radios = {});
 bool lighthouseTrackingBuilt();
 
 } // namespace metalvr

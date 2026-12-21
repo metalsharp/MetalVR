@@ -392,6 +392,7 @@ std::optional<ControllerConfig> parseControllerConfig(std::string_view text) {
   if (!root || !root->isObject()) return std::nullopt;
   ControllerConfig c;
   c.model_number = modelNumber(*root);
+  if ((*root)["device_serial_number"].isString()) c.serial = (*root)["device_serial_number"].string();
   const std::string &n = c.model_number;
   if (n == "Vive. Controller MV" || n == "Vive Controller MV")
     c.kind = ControllerKind::Wand;

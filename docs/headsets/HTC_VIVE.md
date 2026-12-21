@@ -44,6 +44,10 @@ Mode 2 is the largest an Apple silicon Mac is expected to drive without DSC.
 
 `--passthrough` shows the room through the headset's front camera (or the Vive Pro's two) in MetalVR's home.
 
+When using libsurvive, MetalVR reads each paired controller's configuration first. The two readers share a
+Watchman receiver, and simultaneous reads can split one reply between them. The controller serial in the
+configuration links a wand's tracked pose to its inputs even if the receivers are discovered in a different order.
+
 ## What works, checked without the headset
 
 | | Checked by |

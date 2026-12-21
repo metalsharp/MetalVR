@@ -1,0 +1,139 @@
+diff --git a/src/driver_vive.c b/src/driver_vive.c
+index 005cfff..dc3b210 100755
+--- a/src/driver_vive.c
++++ b/src/driver_vive.c
+@@ -447,8 +447,12 @@ struct SurviveUSBInfo {
+ 	struct survive_config_packet *cfg_user;
+ 
+ 	bool request_close, request_reopen;
++
++	wchar_t usb_serial[64];
+ };
+ 
++bool (*survive_vive_radio_is_free)(const wchar_t *usb_serial) = 0;
++
+ struct SurviveViveData {
+ 	SurviveContext *ctx;
+ 	size_t udev_cnt;
+@@ -499,6 +503,8 @@ struct survive_config_packet {
+ 	uint8_t buffer[256];
+ 
+ 	uint16_t expected_cfg_length;
++	bool cfg_started; // the device answered that it starts sending its configuration
++	int bad_configs;
+ 	cstring cfg;
+ 	double start_time;
+ 
+@@ -777,6 +783,12 @@ int survive_vive_add_usb_device(SurviveViveData *sv, survive_usb_device_t d) {
+ 	usbInfo->handle = 0;
+ 	usbInfo->device_info = info;
+ 	usbInfo->viveData = sv;
++#ifdef HIDAPI
++	if (d->serial_number && wcslen(d->serial_number) < sizeof(usbInfo->usb_serial) / sizeof(wchar_t))
++		wcscpy(usbInfo->usb_serial, d->serial_number);
++	else
++		usbInfo->usb_serial[0] = 0;
++#endif
+ 	ret = survive_open_usb_device(sv, d, usbInfo);
+ 
+ 	if (ret) {
+@@ -1029,7 +1041,10 @@ int survive_vive_usb_poll(SurviveContext *ctx, void *v) {
+ 			sv->lastPairTime = now;
+ 		}
+ 
+-		survive_config_poll(usbInfo);
++		if (!usbInfo->cfg_user || usbInfo->interfaces[0].shutdown || !survive_vive_radio_is_free ||
++			!survive_device_is_rf(usbInfo->device_info) ||
++			survive_vive_radio_is_free(usbInfo->usb_serial))
++			survive_config_poll(usbInfo);
+ 
+ 		if (survive_handle_close_request_flag(usbInfo)) {
+ 			i--;
+diff --git a/src/driver_vive.config.h b/src/driver_vive.config.h
+index b101014..e991b14 100644
+--- a/src/driver_vive.config.h
++++ b/src/driver_vive.config.h
+@@ -19,6 +19,7 @@ static int survive_config_submit(struct SurviveUSBInfo *usbInfo) {
+ 
+ static inline void setup_config_req(struct survive_config_packet *config_packet) {
+ 	config_packet->state = SURVIVE_CONFIG_STATE_CONFIG;
++	config_packet->cfg_started = false;
+ 	survive_usb_setup_get_feature_report(config_packet->tx, VIVE_REPORT_CONFIG_READMODE);
+ }
+ static inline void setup_version(struct survive_config_packet *packet) {
+@@ -169,6 +170,7 @@ void handle_config_tx(survive_usb_transfer_t *transfer) {
+ 		switch (cmd) {
+ 		case VIVE_REPORT_CONFIG_READMODE:
+ 			survive_usb_setup_get_feature_report(transfer, VIVE_REPORT_CONFIG_READ);
++			packet->cfg_started = true;
+ 			packet->expected_cfg_length = (buffer[1] << 8 | buffer[2]);
+ 			SV_VERBOSE(100, "Config readmode in %f sec for %s expected length: %d",
+ 					   survive_run_time(ctx) - packet->start_time, survive_colorize(so->codename),
+@@ -179,6 +181,11 @@ void handle_config_tx(survive_usb_transfer_t *transfer) {
+ 			SV_VERBOSE(110, "Config response in %f sec for %s %d %d", survive_run_time(ctx) - packet->start_time,
+ 					   survive_colorize(so->codename), buffer[0], buffer[1]);
+ 
++			if (!packet->cfg_started) {
++				// A continuation without a start can be left by an interrupted read.
++				goto restart_config;
++			}
++
+ 			size_t size = buffer[1];
+ 			str_append_n(&packet->cfg, (const char *)&buffer[2], size);
+ 			if (size == 0) {
+@@ -198,6 +205,12 @@ void handle_config_tx(survive_usb_transfer_t *transfer) {
+ 				uint8_t uncompressed_data[65536];
+ 				int uncompressed_data_len = survive_simple_inflate(ctx, (uint8_t *)packet->cfg.d, packet->cfg.length,
+ 																   uncompressed_data, sizeof(uncompressed_data) - 1);
++				if (uncompressed_data_len < 0 && packet->bad_configs++ < 10) {
++					SV_WARN("The configuration of %s did not unpack; reading it again", survive_colorize(so->codename));
++					str_clear(&packet->cfg);
++					setup_config_req(packet);
++					goto resubmit;
++				}
+ 				if (uncompressed_data_len < 0) {
+ 					SV_ERROR(SURVIVE_ERROR_INVALID_CONFIG, "Invalid config for %s", survive_colorize(so->codename));
+ 					goto cleanup;
+@@ -212,7 +225,14 @@ void handle_config_tx(survive_usb_transfer_t *transfer) {
+ 			goto resubmit;
+ 		}
+ 		default:
+-			SV_ERROR(SURVIVE_ERROR_GENERAL, "Unknown config command 0x%x", cmd);
++			// The answer to another program's request, or an empty one: start again in a moment. An error here would
++			// stop every device.
++			SV_VERBOSE(10, "Unexpected answer 0x%x to the configuration request of %s", cmd, survive_colorize(so->codename));
++		restart_config:
++			str_clear(&packet->cfg);
++			setup_config_req(packet);
++			packet->usbInfo->nextCfgSubmitTime = survive_run_time(ctx) + .02;
++			return;
+ 		}
+ 		break;
+ 	case SURVIVE_CONFIG_STATE_VERSION: {
+diff --git a/src/driver_vive.h b/src/driver_vive.h
+index 4aa7833..09799a2 100644
+--- a/src/driver_vive.h
++++ b/src/driver_vive.h
+@@ -18,9 +18,22 @@
+ #endif
+ 
+ #include "os_generic.h"
++#include <stdbool.h>
++#include <wchar.h>
+ 
+ #define MAX_USB_DEVS 32
+ 
++#ifdef __cplusplus
++extern "C" {
++#endif
++// Set by a program that reads the controllers' configuration itself: whether it is done with the radio that has this
++// USB serial number. A configuration comes over the radio in chunks that each go to one reader, so two that read at
++// once both miss some. 0: every radio is read at once. (HIDAPI only)
++extern bool (*survive_vive_radio_is_free)(const wchar_t *usb_serial);
++#ifdef __cplusplus
++}
++#endif
++
+ enum USB_DEV_t {
+ 	USB_DEV_HMD = 0,
+ 	USB_DEV_HMD_IMU_LH,

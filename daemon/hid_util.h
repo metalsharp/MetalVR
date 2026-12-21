@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace metalvr::hid {
@@ -22,6 +23,16 @@ inline int intProperty(IOHIDDeviceRef device, CFStringRef key) {
 
 inline uint16_t vendor(IOHIDDeviceRef d) { return static_cast<uint16_t>(intProperty(d, CFSTR(kIOHIDVendorIDKey))); }
 inline uint16_t product(IOHIDDeviceRef d) { return static_cast<uint16_t>(intProperty(d, CFSTR(kIOHIDProductIDKey))); }
+
+// the USB serial number, as hidapi has it too
+inline std::string serialNumber(IOHIDDeviceRef d) {
+  char text[256] = "";
+  CFTypeRef p = IOHIDDeviceGetProperty(d, CFSTR(kIOHIDSerialNumberKey));
+  if (p && CFGetTypeID(p) == CFStringGetTypeID() &&
+      CFStringGetCString(static_cast<CFStringRef>(p), text, sizeof(text), kCFStringEncodingASCII))
+    return text;
+  return {};
+}
 
 // the USB interface a HID device is, from the registry above it; 99 when unknown
 inline int interfaceNumber(IOHIDDeviceRef dev) {

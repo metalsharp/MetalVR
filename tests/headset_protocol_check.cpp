@@ -288,8 +288,10 @@ void lighthouseCommands() {
 
 void lighthouseControllers() {
   using namespace lighthouse;
-  const auto wand = parseControllerConfig(R"({"model_number": "Vive. Controller MV", "acc_scale": [1,1,1]})");
+  const auto wand = parseControllerConfig(
+      R"({"model_number": "Vive. Controller MV", "device_serial_number": "TEST-WAND", "acc_scale": [1,1,1]})");
   check(wand && wand->kind == ControllerKind::Wand, "controller config: a Vive wand");
+  check(wand && wand->serial == "TEST-WAND", "controller config: its serial number");
   const auto left = parseControllerConfig(R"({"model_number": "Knuckles EV3.0 Left", "imu": {}})");
   check(left && left->kind == ControllerKind::IndexLeft, "controller config: a left Index controller");
   ImuRanges ranges;

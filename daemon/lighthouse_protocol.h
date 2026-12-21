@@ -172,6 +172,7 @@ enum class ControllerKind { Unknown, Wand, IndexLeft, IndexRight };
 
 struct ControllerConfig {
   std::string model_number;
+  std::string serial; // the controller's own, "LHR-..."
   ControllerKind kind = ControllerKind::Unknown;
   Vec3 acc_bias, acc_scale{1, 1, 1}, gyro_bias, gyro_scale{1, 1, 1};
 };
